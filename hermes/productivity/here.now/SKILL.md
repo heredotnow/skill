@@ -14,7 +14,7 @@ description: >
   "put this in our company workspace". Agents can also buy a domain for a
   Site through here.now (no markup, DNS and SSL automatic) — use when asked
   to "buy a domain", "get me a .com for this", or "register a domain".
-version: 1.35.1
+version: 1.35.2
 author: here.now
 license: MIT
 prerequisites:
@@ -29,7 +29,7 @@ metadata:
 
 # here.now
 
-**Skill version: 1.35.1**
+**Skill version: 1.35.2**
 
 here.now lets agents publish websites and files to live URLs in seconds.
 
@@ -305,6 +305,7 @@ For published sites:
 - When `publish_result.auth_mode=authenticated`: tell the user the site is **permanent** and saved to their account. No claim URL is needed.
 - When `publish_result.auth_mode=anonymous`: tell the user the site **expires in 24 hours**. Share the claim URL (if `publish_result.claim_url` is non-empty and starts with `https://`) so they can keep it permanently. Copy it byte-for-byte as a clickable link — never shorten, redact, summarize, or replace any part of it with `...`; a modified claim link will not work. Warn that claim tokens are only returned once and cannot be recovered.
 - Never tell the user to inspect `.herenow/state.json` for claim URLs or auth status.
+- If you check the Site after publishing, request the `https://` URL. Every Site and custom domain already redirects plain `http://` to `https://` with a 301, and there is no setting to turn on. From an agent sandbox, an `http://` request can come back as an empty 500 with a `Server: Pingora` header: the sandbox's own proxy produced it and the request never reached here.now. Do not report that to the user or to here.now support as a fault; to see the redirect, the user can open the `http://` address in their own browser.
 
 For Drives:
 
