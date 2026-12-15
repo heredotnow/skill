@@ -287,7 +287,8 @@ guess_content_type() {
 # the settings and no values. `.gitignore`, `.github/` and `.envrc` are other
 # names and are published. What was left out is reported once, in
 # publish_result.left_out. The web app and the CLI apply the same rule
-# (packages/shared/src/publish-left-out.ts in the here.now repo).
+# (packages/shared/src/publish-left-out.ts in the here.now repo), and the
+# script's own files further down are part of it.
 is_git_name() {
   local name="${1##*/}" rc=1
   shopt -s nocasematch
@@ -305,6 +306,33 @@ is_env_file_name() {
       *) rc=0 ;;
     esac
   fi
+  shopt -u nocasematch
+  return $rc
+}
+
+# The script's own files are never site content, wherever they sit and
+# however the folder was given: the state it writes after a publish
+# (.herenow/state.json, which holds each anonymous Site's claim token), fork
+# metadata, and a saved API key (.herenow/credentials).
+#
+# Matched on the file's full path, in any letter case, and not on its path
+# inside the folder. Until 1.36.1 the test was that inner path being exactly
+# ".herenow/state.json", and the state file was published whenever it was
+# anything else: below the root of the folder (dist/.herenow/state.json), on
+# every system; and at the root, when the inner path kept the folder's name
+# in front, which it does for a folder given with a trailing slash under GNU
+# find ("site/") and for one with a "[" in its name.
+#
+# One of these below the root of the folder (docs/.herenow/credentials) is
+# named in publish_result.left_out: someone put it there. At the root it is
+# where the script itself keeps it, and it is left out without a word, or
+# every publish from a folder the script has run in would carry the line.
+is_own_file() {
+  local rc=1
+  shopt -s nocasematch
+  case "$1" in
+    */.herenow/state.json|*/.herenow/fork-meta.json|*/.herenow/credentials) rc=0 ;;
+  esac
   shopt -u nocasematch
   return $rc
 }
@@ -336,6 +364,9 @@ left_out_summary() {
 FILES_JSON="[]"
 
 if [[ -f "$TARGET" ]]; then
+  if is_own_file "$TARGET_ABS"; then
+    die "refusing to publish $TARGET: it is this script's own state or credentials file"
+  fi
   bn=$(basename "$TARGET")
   if is_git_name "$bn" || is_env_file_name "$bn"; then
     die "nothing to publish: $bn is not published (.git folders and .env files are always left out)"
@@ -354,20 +385,36 @@ elif [[ -d "$TARGET" ]]; then
   FILE_MAP="{}"
   # Each .git folder is named once and not walked: a repository can hold
   # thousands of object files, and none of them is hashed or sent.
+  #
+  # What is left out is named by its path inside the folder: what find
+  # printed after the folder as it was given, taken by length (inner). The
+  # path the script declares for a published file (rel) is worked out
+  # another way, and keeps the folder's name in front when the folder is
+  # given with a trailing slash under GNU find or has a "[" in its name;
+  # a name on the left-out line never does.
   while IFS= read -r -d '' g; do
-    rel="${g#$TARGET/}"
-    [[ -d "$g" ]] && rel="$rel/"
-    note_left_out "$rel"
+    inner="${g:${#TARGET}}"
+    while [[ "$inner" == /* ]]; do inner="${inner#/}"; done
+    [[ -d "$g" ]] && inner="$inner/"
+    note_left_out "$inner"
   done < <(find "$TARGET" -mindepth 1 -iname .git -prune -print0 | sort -z)
   while IFS= read -r -d '' f; do
     rel="${f#$TARGET/}"
     [[ "$rel" == ".DS_Store" ]] && continue
     [[ "$(basename "$rel")" == ".DS_Store" ]] && continue
-    [[ "$rel" == ".herenow/fork-meta.json" ]] && continue
-    # Local publish state (slug/claim token cache) — never site content.
-    [[ "$rel" == ".herenow/state.json" ]] && continue
-    if is_env_file_name "$rel"; then
-      note_left_out "$rel"
+    # Local publish state (slug/claim token cache) and credentials: never
+    # site content (is_own_file). The full path is the folder's own plus
+    # what find printed after the folder as it was given, taken by length
+    # so that nothing in the folder's name is read as a pattern.
+    inner="${f:${#TARGET}}"
+    while [[ "$inner" == /* ]]; do inner="${inner#/}"; done
+    if is_own_file "$TARGET_ABS/$inner"; then
+      # Below the root (two folders or more in the path): say so.
+      if [[ "$inner" == */*/* ]]; then note_left_out "$inner"; fi
+      continue
+    fi
+    if is_env_file_name "$inner"; then
+      note_left_out "$inner"
       continue
     fi
     sz=$(wc -c < "$f" | tr -d ' ')
@@ -384,7 +431,7 @@ fi
 
 file_count=$(echo "$FILES_JSON" | "$JQ_BIN" 'length')
 if [[ "$file_count" -eq 0 && "$LEFT_OUT_COUNT" -gt 0 ]]; then
-  die "nothing to publish: everything in $TARGET was left out ($(left_out_summary)); .git folders and .env files are never published"
+  die "nothing to publish: everything in $TARGET was left out ($(left_out_summary)); .git folders, .env files and here.now's own state and credentials files are never published"
 fi
 [[ "$file_count" -gt 0 ]] || die "no files found"
 
@@ -723,7 +770,7 @@ echo "publish_result.live_version_id=$LIVE_VERSION_ID" >&2
 echo "publish_result.folder=$FOLDER_OUT" >&2
 # Present only when something was left out (see is_env_file_name above).
 if [[ "$LEFT_OUT_COUNT" -gt 0 ]]; then
-  echo "publish_result.left_out=$(left_out_summary) (.git folders and .env files are never published)" >&2
+  echo "publish_result.left_out=$(left_out_summary) (.git folders, .env files and here.now's own state and credentials files are never published)" >&2
 fi
 
 if [[ "$AUTH_MODE" == "authenticated" ]]; then

@@ -14,7 +14,7 @@ description: >
   "put this in our company workspace". Agents can also buy a domain for a
   Site through here.now (no markup, DNS and SSL automatic) — use when asked
   to "buy a domain", "get me a .com for this", or "register a domain".
-version: 1.36.0
+version: 1.36.1
 author: here.now
 license: MIT
 prerequisites:
@@ -29,7 +29,7 @@ metadata:
 
 # here.now
 
-**Skill version: 1.36.0**
+**Skill version: 1.36.1**
 
 here.now lets agents publish websites and files to live URLs in seconds.
 
@@ -98,7 +98,7 @@ Some environments receive this document without the bundled `scripts/` directory
 npx skills add heredotnow/skill --skill here-now -g
 ```
 
-or call the API directly — every script workflow in this document is a wrapper over the public API. Publishing is a three-step flow: `POST /api/v1/publish` with a `files` array (`[{path, size}]`) returns presigned upload targets, `PUT` each file's bytes to its returned URL, then `POST` the returned `finalizeUrl`. The site is not live until finalize succeeds. Full walkthrough with request/response examples: https://here.now/docs#create (then #upload and #finalize), machine-readable schemas: https://here.now/openapi.json. When you build the `files` array yourself, leave out `.git` folders and `.env` files (the rule under "Create a site"): the script does this for you, the API publishes what it is sent.
+or call the API directly — every script workflow in this document is a wrapper over the public API. Publishing is a three-step flow: `POST /api/v1/publish` with a `files` array (`[{path, size}]`) returns presigned upload targets, `PUT` each file's bytes to its returned URL, then `POST` the returned `finalizeUrl`. The site is not live until finalize succeeds. Full walkthrough with request/response examples: https://here.now/docs#create (then #upload and #finalize), machine-readable schemas: https://here.now/openapi.json. When you build the `files` array yourself, leave out `.git` folders and `.env` files, and the script's own `.herenow/state.json`, `.herenow/fork-meta.json` and `.herenow/credentials` (the rule under "Create a site"): the script does this for you, the API publishes what it is sent.
 
 ## Create a site
 
@@ -116,7 +116,7 @@ With a saved API key, the site is permanent.
 
 **File structure:** For HTML sites, place `index.html` at the root of the directory you publish, not inside a subdirectory. The directory's contents become the site root. For example, publish `my-site/` where `my-site/index.html` exists — don't publish a parent folder that contains `my-site/`.
 
-**Left out of every publish:** `.git` folders and `.env` files. The script does not send anything in a folder named `.git` (or a file with that name), nor any file named `.env` or starting with `.env.` (`.env.local`, `.env.production`), at any depth, so a project folder can be published without putting its repository or its keys at the Site's address. `.env.example`, `.env.sample` and `.env.template` are published, and so are `.gitignore` and `.github/`. When anything was left out, the script prints one `publish_result.left_out=` line naming it. If the Site needs a key at run time, put it in an account secret behind a proxy route (https://here.now/docs#proxy-routes), never in a published file.
+**Left out of every publish:** `.git` folders and `.env` files. The script does not send anything in a folder named `.git` (or a file with that name), nor any file named `.env` or starting with `.env.` (`.env.local`, `.env.production`), at any depth, so a project folder can be published without putting its repository or its keys at the Site's address. `.env.example`, `.env.sample` and `.env.template` are published, and so are `.gitignore` and `.github/`. The script's own files stay behind too, wherever in the folder they sit: `.herenow/state.json`, `.herenow/fork-meta.json` and `.herenow/credentials`; the rest of `.herenow/` (`proxy.json`, `data.json`) is site configuration and is published. When anything was left out, the script prints one `publish_result.left_out=` line naming it (its own files only when one sits below the root of the folder). If the Site needs a key at run time, put it in an account secret behind a proxy route (https://here.now/docs#proxy-routes), never in a published file.
 
 You can also publish raw files without any HTML. Single files get a rich auto-viewer (images, PDF, video, audio). Multiple files get an auto-generated directory listing with folder navigation and an image gallery.
 
@@ -291,6 +291,7 @@ After every site create/update, the script writes to `.herenow/state.json` in th
 
 Before creating or updating sites, you may check this file to find prior slugs.
 Treat `.herenow/state.json` as internal cache only.
+It can hold claim tokens. The script never publishes it, or a `.herenow/fork-meta.json` or `.herenow/credentials` file, wherever one sits in the folder you publish and however you name that folder; if you build the `files` array yourself, leave them out too.
 Never present this local file path as a URL, and never use it as source of truth for auth mode, expiry, or claim URL.
 
 ## What to tell the user
@@ -301,7 +302,7 @@ For published sites:
 - Put the site URL on its own line with nothing else on that line — no punctuation, dashes, or status text after it (chat clients autolink everything up to whitespace, gluing your words into the URL). Status details like "permanent, saved to your account" go on the following line.
 - Read and follow `publish_result.*` lines from script stderr to determine auth mode.
 - `publish_result.warning=` lines are non-fatal: the Site is live, but something needs attention (an invalid `.herenow/proxy.json`, or a `.wasm` build published without `--cross-origin-isolation`). Act on them or tell the user.
-- When there is a `publish_result.left_out=` line, tell the user what was left out and that here.now never publishes `.git` folders or `.env` files. The Site is live without them.
+- When there is a `publish_result.left_out=` line, tell the user what was left out and that here.now never publishes `.git` folders, `.env` files, or its own state and credentials files. The Site is live without them.
 - When `publish_result.account_url` is non-empty (workspace publishes), share it as the primary team URL alongside `siteUrl`.
 - When `publish_result.primary_url` is non-empty, share it first; `siteUrl` stays valid.
 - When `publish_result.folder` is non-empty, mention that the Site is filed in that folder in their dashboard.
