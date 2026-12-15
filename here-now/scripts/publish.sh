@@ -278,20 +278,87 @@ guess_content_type() {
   esac
 }
 
+# Never published, at any depth and in any letter case: a `.git` folder (or
+# a file named `.git`, a worktree's pointer) and a `.env` file. A folder
+# published from a working copy otherwise carries its repository and its
+# environment file along, and both are then public at the Site's address.
+# `.env` means the name `.env` or one that starts with `.env.`, except
+# `.env.example`, `.env.sample` and `.env.template`, which hold the names of
+# the settings and no values. `.gitignore`, `.github/` and `.envrc` are other
+# names and are published. What was left out is reported once, in
+# publish_result.left_out. The web app and the CLI apply the same rule
+# (packages/shared/src/publish-left-out.ts in the here.now repo).
+is_git_name() {
+  local name="${1##*/}" rc=1
+  shopt -s nocasematch
+  [[ "$name" == ".git" ]] && rc=0
+  shopt -u nocasematch
+  return $rc
+}
+
+is_env_file_name() {
+  local name="${1##*/}" rc=1
+  shopt -s nocasematch
+  if [[ "$name" == ".env" || "$name" == .env.* ]]; then
+    case "$name" in
+      .env.example|.env.sample|.env.template) ;;
+      *) rc=0 ;;
+    esac
+  fi
+  shopt -u nocasematch
+  return $rc
+}
+
+LEFT_OUT_COUNT=0
+LEFT_OUT_NAMES=""
+LEFT_OUT_NAMES_MAX=10
+note_left_out() {
+  # A file name can hold a newline; keep the report on one line. Done in
+  # the shell, not with tr: the BSD tr on a Mac exits with "Illegal byte
+  # sequence" on a name that is not valid text in the current locale, and
+  # under set -e that would end the publish over a name in a report.
+  local name="${1//[[:cntrl:]]/}"
+  LEFT_OUT_COUNT=$((LEFT_OUT_COUNT + 1))
+  if [[ "$LEFT_OUT_COUNT" -le "$LEFT_OUT_NAMES_MAX" ]]; then
+    LEFT_OUT_NAMES="${LEFT_OUT_NAMES:+$LEFT_OUT_NAMES, }$name"
+  fi
+}
+
+left_out_summary() {
+  if [[ "$LEFT_OUT_COUNT" -gt "$LEFT_OUT_NAMES_MAX" ]]; then
+    echo "$LEFT_OUT_NAMES and $((LEFT_OUT_COUNT - LEFT_OUT_NAMES_MAX)) more"
+  else
+    echo "$LEFT_OUT_NAMES"
+  fi
+}
+
 # Build file manifest as JSON array
 FILES_JSON="[]"
 
 if [[ -f "$TARGET" ]]; then
+  bn=$(basename "$TARGET")
+  if is_git_name "$bn" || is_env_file_name "$bn"; then
+    die "nothing to publish: $bn is not published (.git folders and .env files are always left out)"
+  fi
   sz=$(wc -c < "$TARGET" | tr -d ' ')
   ct=$(guess_content_type "$TARGET")
-  bn=$(basename "$TARGET")
   h=$(compute_sha256 "$TARGET")
   FILES_JSON=$("$JQ_BIN" -n --arg p "$bn" --argjson s "$sz" --arg c "$ct" --arg h "$h" \
     '[{"path":$p,"size":$s,"contentType":$c,"hash":$h}]')
   FILE_MAP=$("$JQ_BIN" -n --arg p "$bn" --arg a "$(cd "$(dirname "$TARGET")" && pwd)/$(basename "$TARGET")" \
     '{($p):$a}')
 elif [[ -d "$TARGET" ]]; then
+  if is_git_name "$TARGET_ABS"; then
+    die "nothing to publish: $TARGET is a .git folder, and .git folders are never published"
+  fi
   FILE_MAP="{}"
+  # Each .git folder is named once and not walked: a repository can hold
+  # thousands of object files, and none of them is hashed or sent.
+  while IFS= read -r -d '' g; do
+    rel="${g#$TARGET/}"
+    [[ -d "$g" ]] && rel="$rel/"
+    note_left_out "$rel"
+  done < <(find "$TARGET" -mindepth 1 -iname .git -prune -print0 | sort -z)
   while IFS= read -r -d '' f; do
     rel="${f#$TARGET/}"
     [[ "$rel" == ".DS_Store" ]] && continue
@@ -299,6 +366,10 @@ elif [[ -d "$TARGET" ]]; then
     [[ "$rel" == ".herenow/fork-meta.json" ]] && continue
     # Local publish state (slug/claim token cache) — never site content.
     [[ "$rel" == ".herenow/state.json" ]] && continue
+    if is_env_file_name "$rel"; then
+      note_left_out "$rel"
+      continue
+    fi
     sz=$(wc -c < "$f" | tr -d ' ')
     ct=$(guess_content_type "$f")
     h=$(compute_sha256 "$f")
@@ -306,12 +377,15 @@ elif [[ -d "$TARGET" ]]; then
     FILES_JSON=$(echo "$FILES_JSON" | "$JQ_BIN" --arg p "$rel" --argjson s "$sz" --arg c "$ct" --arg h "$h" \
       '. + [{"path":$p,"size":$s,"contentType":$c,"hash":$h}]')
     FILE_MAP=$(echo "$FILE_MAP" | "$JQ_BIN" --arg p "$rel" --arg a "$abs" '. + {($p):$a}')
-  done < <(find "$TARGET" -type f -print0 | sort -z)
+  done < <(find "$TARGET" -mindepth 1 -iname .git -prune -o -type f -print0 | sort -z)
 else
   die "not a file or directory: $TARGET"
 fi
 
 file_count=$(echo "$FILES_JSON" | "$JQ_BIN" 'length')
+if [[ "$file_count" -eq 0 && "$LEFT_OUT_COUNT" -gt 0 ]]; then
+  die "nothing to publish: everything in $TARGET was left out ($(left_out_summary)); .git folders and .env files are never published"
+fi
 [[ "$file_count" -gt 0 ]] || die "no files found"
 
 # Build request body
@@ -647,6 +721,10 @@ echo "publish_result.account_url=$ACCOUNT_URL" >&2
 echo "publish_result.primary_url=$PRIMARY_URL" >&2
 echo "publish_result.live_version_id=$LIVE_VERSION_ID" >&2
 echo "publish_result.folder=$FOLDER_OUT" >&2
+# Present only when something was left out (see is_env_file_name above).
+if [[ "$LEFT_OUT_COUNT" -gt 0 ]]; then
+  echo "publish_result.left_out=$(left_out_summary) (.git folders and .env files are never published)" >&2
+fi
 
 if [[ "$AUTH_MODE" == "authenticated" ]]; then
   echo "authenticated publish (permanent, saved to your account)" >&2
