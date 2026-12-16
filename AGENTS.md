@@ -26,6 +26,7 @@ If local skill text and live docs disagree, prefer live docs for product capabil
 
 - Keep `here-now/SKILL.md` and `skills/here-now/SKILL.md` synchronized.
 - Keep helper scripts such as `publish.sh` and `drive.sh` compatible with documented behavior.
+- Drives and public profiles are being retired. `drive.sh` only lists and downloads files so that holders can take them out; do not add Drive or profile guidance, commands, or keywords.
 - Do not add claims for MCP, OAuth, Web Bot Auth, verified platform integrations, or official public CLI packaging unless those surfaces are live and maintained.
 - Never commit credentials, API keys, Drive tokens, or `.herenow/state.json`.
 - Prefer small, reviewable changes that preserve existing install commands and script output contracts.

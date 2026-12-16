@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# here.now Drives are being retired. This script only takes files out of a
+# Drive that already exists: it lists and downloads, and writes nothing.
+
 BASE_URL="https://here.now"
 CREDENTIALS_FILE="$HOME/.herenow/credentials"
 API_KEY="${HERENOW_API_KEY:-}"
 DRIVE_TOKEN="${HERENOW_DRIVE_TOKEN:-}"
 ALLOW_NON_HERENOW_BASE_URL=0
-MAX_FILE_BYTES=$((500 * 1024 * 1024))
+DOCS_URL="https://here.now/docs#drives"
+RETIREMENT="here.now Drives are being retired: existing Drives become read-only on January 14, 2027, and their files are deleted on February 13, 2027."
 
 usage() {
   cat <<'USAGE'
 Usage: drive.sh [global options] <command> [args]
+
+here.now Drives are being retired. Do not start using a Drive.
+Existing Drives become read-only on January 14, 2027, and their files are
+deleted on February 13, 2027. This script takes files out of a Drive that
+already exists; it writes nothing.
 
 Global options:
   --api-key <key>        Account API key (or $HERENOW_API_KEY / ~/.herenow/credentials)
@@ -19,19 +28,22 @@ Global options:
   --allow-nonherenow-base-url
 
 Commands:
-  create [name] [--default]
-  default
-  ls
-  ls <drive> [prefix]
-  cat <drive> <path>
-  put <drive> <path> --from <local-file>
-  import <drive> <prefix> --from <local-folder> [--dry-run]
-  export <drive> <prefix> --to <local-folder> [--dry-run]
-  rm <drive> <path> [--recursive --confirm <path>]
-  share <drive> --perms read|write [--prefix notes/] [--ttl 30d] [--label text] [--manage-tokens]
-  tokens <drive>
-  revoke <drive> <tokenId>
-  delete <drive> --confirm "<drive name>"
+  ls                                List the account's Drives
+  ls <drive> [prefix]               List a Drive's files (one page of up to 200; nextCursor when there are more)
+  cat <drive> <path>                Print one file
+  export <drive> [folder] --to <local-folder> [--dry-run]
+                                    Download every file in a Drive, or in one folder of it.
+                                    Never writes over a file that is already there: one
+                                    that matches the Drive's is left and not fetched again,
+                                    so a run that was cut short can be run again. Ends with
+                                    exported= already_there= skipped= failed= and exits 1
+                                    when a file was skipped or failed; each is named.
+                                    --dry-run writes nothing and ends with would_export=.
+
+<drive> is a drv_ id, a Drive's name, or "default" for the account's default
+Drive. With a Drive token, use the drv_ id.
+
+What else still answers for a Drive that is in use: https://here.now/docs#drives
 USAGE
   exit 1
 }
@@ -50,9 +62,7 @@ else
   die "requires jq"
 fi
 
-for cmd in curl file; do
-  command -v "$cmd" >/dev/null 2>&1 || die "requires $cmd"
-done
+command -v curl >/dev/null 2>&1 || die "requires curl"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -69,6 +79,14 @@ done
 CMD="${1:-}"
 [[ -n "$CMD" ]] || usage
 shift || true
+
+# Said before credentials are looked for, so that the answer is the same
+# with or without them.
+case "$CMD" in
+  create|default|put|import|rm|share|tokens|revoke|delete)
+    die "drive.sh $CMD is no longer part of this script. $RETIREMENT The script now only lists and downloads files (ls, cat, export); $DOCS_URL says what else still answers for a Drive that is already in use."
+    ;;
+esac
 
 if [[ -z "$API_KEY" && -z "$DRIVE_TOKEN" && -f "$CREDENTIALS_FILE" ]]; then
   API_KEY=$(tr -d '[:space:]' < "$CREDENTIALS_FILE")
@@ -96,70 +114,93 @@ else
   die "missing credentials; set HERENOW_API_KEY, HERENOW_DRIVE_TOKEN, or ~/.herenow/credentials"
 fi
 
-compute_sha256() {
-  local f="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$f" | cut -d' ' -f1
+# What a refused call said, from the file its body was saved to. The API's
+# `message` is written for an agent to act on and repeat to its user, so it
+# is printed with the short `error`. What both say is said once: a call the
+# retirement has closed (410 drives_retired) carries the instruction at the
+# end of each, because copies of this script from before 1.37.0 print
+# `error` alone.
+ERROR_TEXT='
+[.error, .message] | map(select(type == "string" and length > 0)) as $t
+| if ($t | length) < 2 then ($t[0] // "")
+  elif ($t[1] | contains($t[0])) then $t[1]
   else
-    shasum -a 256 "$f" | cut -d' ' -f1
-  fi
+    ($t[0] | split(". ")) as $parts
+    | first(
+        range(1; $parts | length) as $k
+        | ($parts[$k:] | join(". ")) as $tail
+        | select(($tail | length) > 0 and ($t[1] | endswith($tail)))
+        | ($parts[:$k] | join(". ")) + ". " + $t[1]
+      ) // ($t | join(" "))
+  end'
+error_text() {
+  local file="$1"
+  local text
+  text=$("$JQ_BIN" -r "$ERROR_TEXT" "$file" 2>/dev/null || true)
+  [[ -n "$text" ]] || text="$(head -c 300 "$file" 2>/dev/null | tr -d '\000-\037' || true)"
+  [[ -n "$text" ]] || text="no answer from $BASE_URL"
+  printf '%s\n' "$text"
 }
 
-guess_content_type() {
-  local f="$1"
-  case "${f##*.}" in
-    html|htm) echo "text/html; charset=utf-8" ;;
-    css) echo "text/css; charset=utf-8" ;;
-    js|mjs) echo "text/javascript; charset=utf-8" ;;
-    json) echo "application/json; charset=utf-8" ;;
-    md|txt) echo "text/plain; charset=utf-8" ;;
-    svg) echo "image/svg+xml" ;;
-    png) echo "image/png" ;;
-    jpg|jpeg) echo "image/jpeg" ;;
-    gif) echo "image/gif" ;;
-    webp) echo "image/webp" ;;
-    pdf) echo "application/pdf" ;;
-    *) file --brief --mime-type "$f" 2>/dev/null || echo "application/octet-stream" ;;
-  esac
+# Fetches one URL into a file. 0 when the file holds the body of a 2xx
+# answer. Otherwise 1, the file is gone, and FETCH_ERROR says why. Storage
+# that is busy answers 503, and a connection can drop: both are tried three
+# times. A failure to write the file here (curl's exit 23) is not.
+FETCH_ERROR=""
+fetch() {
+  local url="$1"
+  local dest="$2"
+  local code rc attempt
+  for attempt in 1 2 3; do
+    rc=0
+    code=$(curl -sS -o "$dest" -w "%{http_code}" "$url" "${auth_header[@]}" 2>"$dest.err") || rc=$?
+    [[ "$rc" -eq 0 ]] || code="000"
+    [[ "$rc" -ne 23 ]] || break
+    [[ "$code" == "503" || "$code" == "429" || "$code" == "000" ]] || break
+    [[ "$attempt" -eq 3 ]] || sleep $((attempt * 2))
+  done
+  if [[ "$code" == "000" ]]; then
+    FETCH_ERROR="the download did not complete: $(head -n 1 "$dest.err" 2>/dev/null | cut -c1-200)"
+    [[ "$rc" -ne 23 ]] || FETCH_ERROR="it could not be written here (is the disk full?)"
+    rm -f -- "$dest" "$dest.err"
+    return 1
+  fi
+  if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
+    FETCH_ERROR="HTTP $code: $(error_text "$dest")"
+    rm -f -- "$dest" "$dest.err"
+    return 1
+  fi
+  rm -f -- "$dest.err"
+  return 0
 }
 
 api_json() {
-  local method="$1"; shift
-  local url="$1"; shift
-  local body="${1:-}"
+  local url="$1"
   local tmp
   tmp=$(mktemp)
-  local code
-  if [[ -n "$body" ]]; then
-    code=$(curl -sS -o "$tmp" -w "%{http_code}" -X "$method" "$url" "${auth_header[@]}" -H "content-type: application/json" -d "$body")
-  else
-    code=$(curl -sS -o "$tmp" -w "%{http_code}" -X "$method" "$url" "${auth_header[@]}")
-  fi
-  if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
-    local err
-    err=$("$JQ_BIN" -r '.error // empty' "$tmp" 2>/dev/null || true)
-    [[ -n "$err" ]] || err="$(cat "$tmp")"
-    rm -f "$tmp"
-    die "HTTP $code: $err"
-  fi
+  fetch "$url" "$tmp" || die "$FETCH_ERROR"
   cat "$tmp"
-  rm -f "$tmp"
+  rm -f -- "$tmp"
 }
 
 urlenc() {
   "$JQ_BIN" -nr --arg v "$1" '$v|@uri'
 }
 
+# A Drive path as it goes in a URL: each part encoded, the slashes kept.
 urlenc_path() {
-  local path="$1"
-  local out=""
-  local part
-  IFS='/' read -r -a parts <<< "$path"
-  for part in "${parts[@]}"; do
-    [[ -n "$out" ]] && out="$out/"
-    out="$out$(urlenc "$part")"
-  done
-  echo "$out"
+  "$JQ_BIN" -nr --arg v "$1" '$v | split("/") | map(@uri) | join("/")'
+}
+
+# The id of the one Drive in a list the server sent. It goes into URLs, so
+# it is passed on only when it is made of letters, digits, "_" and "-".
+listed_id() {
+  local found
+  found=$(echo "$1" | "$JQ_BIN" -r '.[0].id | if type == "string" then . else "" end')
+  case "$found" in
+    "" | *[!A-Za-z0-9_-]*) die "the server listed a Drive with an id this script cannot use" ;;
+  esac
+  echo "$found"
 }
 
 resolve_drive() {
@@ -171,242 +212,356 @@ resolve_drive() {
   if [[ -n "$DRIVE_TOKEN" ]]; then
     die "drive tokens must reference drives by drv_ id; use account credentials to resolve drive names"
   fi
+  # Names are read from the list. GET /api/v1/drives/default is not used: it
+  # makes a default Drive for an account that has none.
+  local drives rows count
+  drives=$(api_json "$BASE_URL/api/v1/drives")
   if [[ "$name" == "default" || "$name" == "my-drive" || "$name" == "My Drive" ]]; then
-    api_json GET "$BASE_URL/api/v1/drives/default" | "$JQ_BIN" -r '.drive.id'
-    return
+    rows=$(echo "$drives" | "$JQ_BIN" '[.drives[] | select(.isDefault == true)]')
+    count=$(echo "$rows" | "$JQ_BIN" 'length')
+    if [[ "$count" -eq 1 ]]; then
+      listed_id "$rows"
+      return
+    fi
+    [[ "$name" == "My Drive" ]] || die "this account has no default Drive; run 'drive.sh ls' to see its Drives"
   fi
-  local rows count
-  rows=$(api_json GET "$BASE_URL/api/v1/drives" | "$JQ_BIN" --arg n "$name" '[.drives[] | select(.name == $n)]')
+  rows=$(echo "$drives" | "$JQ_BIN" --arg n "$name" '[.drives[] | select(.name == $n)]')
   count=$(echo "$rows" | "$JQ_BIN" 'length')
-  [[ "$count" -eq 1 ]] || die "drive name '$name' matched $count drives; use a drv_ id"
-  echo "$rows" | "$JQ_BIN" -r '.[0].id'
+  [[ "$count" -eq 1 ]] || die "drive name '$name' matched $count drives; run 'drive.sh ls' and use a drv_ id"
+  listed_id "$rows"
 }
 
-drive_head() {
-  local id="$1"
-  api_json GET "$BASE_URL/api/v1/drives/$id" | "$JQ_BIN" -r '.drive.headVersionId // .headVersionId // empty'
-}
+# ---- export ----------------------------------------------------------------
+#
+# What export holds to, whatever the server lists:
+#   - it writes only inside --to, and never through a symbolic link;
+#   - it never writes over a file that is already there;
+#   - a file appears under its name only when all of it has arrived;
+#   - one file that cannot be exported does not stop the others.
 
-file_meta() {
-  local id="$1"
-  local path="$2"
-  local prefix
-  prefix=$(urlenc "$path")
-  api_json GET "$BASE_URL/api/v1/drives/$id/files?prefix=$prefix&limit=200" | "$JQ_BIN" -c --arg p "$path" '.files[]? | select(.path == $p)' | head -n 1
-}
+# One line for each entry of a listing page, fields separated by the unit
+# separator (0x1f):
+#   S <size or -> <sha256 or -> <path>    a name that can be written
+#   U <the name, as JSON>                 a name that cannot
+# The shell reads these lines, so nothing the server sent goes into one as
+# it came: a field that held the separator or a line break would be read as
+# another entry, one whose path was never looked at. Each field is rebuilt
+# from what was checked. A size is a whole number or "-". A sha256 is 64
+# hex digits or "-" (checked a character at a time: a pattern's "$" also
+# matches before a line break). A name is passed only when it can be
+# written: no part of it empty, "." or "..", which is also a leading or
+# trailing slash, and no control character (a line break among them) or
+# backslash in it. The API refuses every such name when a file is stored;
+# this is for a server that lists one anyway.
+LISTING_LINES='
+def unwritable:
+  (type != "string") or (length == 0)
+  or (explode | any(.[]; . < 32 or . == 92))
+  or (split("/") | any(.[]; . == "" or . == "." or . == ".."));
+def whole_number:
+  if type == "number" and . >= 0 and . == floor and . < 1e15 then (tostring | if (explode | all(.[]; . >= 48 and . <= 57)) then . else "-" end) else "-" end;
+def sha256_hex:
+  if type == "string" then
+    (ltrimstr("sha256:") | ascii_downcase) as $h
+    | if ($h | explode | (length == 64 and all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102)))) then $h else "-" end
+  else "-" end;
+.files[]
+| (.path? // null) as $p
+| if ($p | unwritable) then "U\u001f\($p | tojson)"
+  else "S\u001f\((.size? // null) | whole_number)\u001f\((.sha256? // null) | sha256_hex)\u001f\($p)"
+  end'
 
-put_file() {
-  local drive="$1"; shift
-  local path="$1"; shift
-  local local_file=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --from) local_file="$2"; shift 2 ;;
-      *) die "unexpected put argument: $1" ;;
-    esac
-  done
-  [[ -f "$local_file" ]] || die "--from must be a file"
-  local id sz ct sha meta body upload upload_url upload_id http_code
-  id=$(resolve_drive "$drive")
-  sz=$(wc -c < "$local_file" | tr -d ' ')
-  [[ "$sz" -le "$MAX_FILE_BYTES" ]] || die "$path exceeds the $MAX_FILE_BYTES byte Drive file limit"
-  ct=$(guess_content_type "$local_file")
-  sha=$(compute_sha256 "$local_file")
-  meta=$(file_meta "$id" "$path" || true)
-  body=$("$JQ_BIN" -n --arg p "$path" --argjson s "$sz" --arg c "$ct" --arg sha "$sha" \
-    '{path:$p,size:$s,contentType:$c,sha256:$sha}')
-  if [[ -n "$meta" ]]; then
-    etag=$(echo "$meta" | "$JQ_BIN" -r '.etag')
-    body=$(echo "$body" | "$JQ_BIN" --arg e "$etag" '.ifMatch = $e')
-  else
-    body=$(echo "$body" | "$JQ_BIN" '.ifNoneMatch = "*"')
+HASH_TOOL=""
+find_hash_tool() {
+  if command -v sha256sum >/dev/null 2>&1; then HASH_TOOL="sha256sum"
+  elif command -v shasum >/dev/null 2>&1; then HASH_TOOL="shasum"
+  elif command -v openssl >/dev/null 2>&1; then HASH_TOOL="openssl"
   fi
-  upload=$(api_json POST "$BASE_URL/api/v1/drives/$id/files/uploads" "$body")
-  upload_url=$(echo "$upload" | "$JQ_BIN" -r '.uploadUrl')
-  upload_id=$(echo "$upload" | "$JQ_BIN" -r '.uploadId')
-  # `|| http_code=000`: a connection-level failure would otherwise exit the
-  # script under set -e with only curl's message, before the hint below.
-  http_code=$(curl -sS -o /dev/null -w "%{http_code}" -X PUT "$upload_url" -H "Content-Type: $ct" --data-binary "@$local_file") || http_code="000"
-  [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]] || die "upload failed for $path (HTTP $http_code). The upload URL PUTs directly to *.r2.cloudflarestorage.com, not to here.now; if this environment restricts outbound network access, allow that host as well as here.now."
-  api_json POST "$BASE_URL/api/v1/drives/$id/files/finalize" "$("$JQ_BIN" -n --arg u "$upload_id" '{uploadId:$u}')" | "$JQ_BIN" .
+}
+
+# Read from stdin, so that no tool has the file's name to quote.
+sha256_of() {
+  case "$HASH_TOOL" in
+    sha256sum) sha256sum < "$1" | cut -d' ' -f1 ;;
+    shasum) shasum -a 256 < "$1" | cut -d' ' -f1 ;;
+    openssl) openssl dgst -sha256 < "$1" | sed 's/^.*= *//' ;;
+  esac
+}
+
+# Whether a local file is the one the listing describes: 0 it is, 1 it is
+# not, 2 the listing gave nothing this machine can compare.
+same_as_listed() {
+  local file="$1"
+  local want_size="$2"
+  local want_sha="$3"
+  local got compared=2
+  if [[ "$want_size" != "-" ]]; then
+    got=$(wc -c < "$file" | tr -d '[:space:]')
+    [[ "$got" == "$want_size" ]] || return 1
+    compared=0
+  fi
+  if [[ "$want_sha" != "-" && -n "$HASH_TOOL" ]]; then
+    got=$(sha256_of "$file")
+    [[ "$got" == "$want_sha" ]] || return 1
+    compared=0
+  fi
+  return "$compared"
+}
+
+# Makes the folder a file goes in, a part at a time, under $to. 0 made or
+# there; 1 could not be made; 2 a symbolic link is in the way (following it
+# could write outside $to); 3 a file has the folder's name.
+make_parent() {
+  local rel="$1"
+  local cur="$to"
+  local part
+  local parts
+  [[ "$rel" == */* ]] || return 0
+  IFS='/' read -r -a parts <<< "${rel%/*}"
+  for part in "${parts[@]}"; do
+    cur="$cur/$part"
+    if [[ -L "$cur" ]]; then
+      return 2
+    elif [[ -d "$cur" ]]; then
+      continue
+    elif [[ -e "$cur" ]]; then
+      return 3
+    else
+      mkdir -- "$cur" 2>/dev/null || return 1
+    fi
+  done
+  return 0
+}
+
+exported=0
+already=0
+skipped=0
+failed=0
+
+skip() {
+  skipped=$((skipped + 1))
+  printf 'skipped: %s (%s)\n' "$1" "$2" >&2
+}
+
+fail() {
+  failed=$((failed + 1))
+  printf 'failed: %s (%s)\n' "$1" "$2" >&2
+}
+
+export_totals() {
+  if [[ "$dry" -eq 1 ]]; then
+    echo "would_export=$exported skipped=$skipped (dry run: nothing was written)"
+  else
+    echo "exported=$exported already_there=$already skipped=$skipped failed=$failed"
+  fi
+  if [[ $((skipped + failed)) -gt 0 ]]; then
+    {
+      echo "$((skipped + failed)) file(s) in the Drive were not exported; each is named above."
+      [[ "$failed" -eq 0 ]] || echo "Run the same command again for the ones that failed: a file that is already here is not fetched again."
+      [[ "$skipped" -eq 0 ]] || echo "A skipped file can be saved under a name of your choosing: drive.sh cat <drive> <path> > <file>"
+    } >&2
+    return 1
+  fi
+  return 0
+}
+
+# One listed file. $1 size, $2 sha256, $3 its path in the Drive.
+export_one() {
+  local size="$1"
+  local sha="$2"
+  local p="$3"
+  local rel="$p"
+  local out rc
+  [[ "$size" =~ ^[0-9]+$ ]] || size="-"
+  [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || sha="-"
+
+  # Asked again here, where the path is about to be used, so that what is
+  # written does not rest on how the line was put together: no empty, "."
+  # or ".." part. (Not a test for control characters: DEL is one, and the
+  # API takes it in a name.)
+  case "/$p/" in
+    *//* | */./* | */../*)
+      skip "$("$JQ_BIN" -n --arg v "$p" '$v | tojson')" "a name that cannot be written inside the folder"
+      return 0
+      ;;
+  esac
+
+  if [[ -n "$list_prefix" ]]; then
+    if [[ "${p:0:${#list_prefix}}" != "$list_prefix" ]]; then
+      skip "$p" "it is not under $list_prefix, the folder asked for"
+      return 0
+    fi
+    rel="${p:${#list_prefix}}"
+  fi
+  case "/$rel/" in
+    *//* | */./* | */../*)
+      skip "$p" "it has no name that can be written under $list_prefix"
+      return 0
+      ;;
+  esac
+  if [[ -n "$part_dir_name" && ( "$rel" == "$part_dir_name" || "$rel" == "$part_dir_name"/* ) ]]; then
+    skip "$p" "its name is one this export uses while it runs"
+    return 0
+  fi
+  out="$to/$rel"
+
+  if [[ "$dry" -eq 1 ]]; then
+    printf 'download %s -> %s\n' "$p" "$out"
+    exported=$((exported + 1))
+    return 0
+  fi
+
+  rc=0
+  make_parent "$rel" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) skip "$p" "a symbolic link is in the way in $to, and nothing is written through one"; return 0 ;;
+    3) skip "$p" "a file is already there with the name of its folder, and one name cannot be both"; return 0 ;;
+    *) fail "$p" "its folder could not be made in $to"; return 0 ;;
+  esac
+
+  if [[ -L "$out" || -e "$out" ]]; then
+    if [[ -f "$out" && ! -L "$out" ]]; then
+      rc=0
+      same_as_listed "$out" "$size" "$sha" || rc=$?
+      case "$rc" in
+        0) already=$((already + 1)) ;;
+        1) skip "$p" "a different file is already at $out, and it is not written over" ;;
+        *) skip "$p" "a file is already at $out and could not be compared with the Drive's, and it is not written over" ;;
+      esac
+    else
+      skip "$p" "a folder or a link is already at $out"
+    fi
+    return 0
+  fi
+
+  if ! fetch "$BASE_URL/api/v1/drives/$id/files/$(urlenc_path "$p")" "$part"; then
+    fail "$p" "$FETCH_ERROR"
+    return 0
+  fi
+  rc=0
+  same_as_listed "$part" "$size" "$sha" || rc=$?
+  if [[ "$rc" -eq 1 ]]; then
+    rm -f -- "$part"
+    fail "$p" "what arrived is not the file the Drive lists: its size or sha256 differs"
+    return 0
+  fi
+  # -n: if something took the name in the meantime it is left alone, and
+  # the download is still at its temporary name.
+  mv -n -- "$part" "$out" 2>/dev/null || true
+  if [[ -e "$part" ]]; then
+    rm -f -- "$part"
+    fail "$p" "it could not be given its name in $to"
+    return 0
+  fi
+  exported=$((exported + 1))
+  return 0
 }
 
 case "$CMD" in
-  create)
-    name=""
-    is_default="false"
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --default) is_default="true"; shift ;;
-        *) [[ -z "$name" ]] && name="$1" || die "unexpected argument: $1"; shift ;;
-      esac
-    done
-    body=$("$JQ_BIN" -n --arg n "$name" --argjson d "$is_default" '{isDefault:$d} + (if $n == "" then {} else {name:$n} end)')
-    api_json POST "$BASE_URL/api/v1/drives" "$body" | "$JQ_BIN" .
-    ;;
-  default)
-    api_json GET "$BASE_URL/api/v1/drives/default" | "$JQ_BIN" .
-    ;;
   ls)
     if [[ $# -eq 0 ]]; then
       [[ -z "$DRIVE_TOKEN" ]] || die "drive tokens cannot list drives; pass a drv_ id"
-      api_json GET "$BASE_URL/api/v1/drives" | "$JQ_BIN" .
+      api_json "$BASE_URL/api/v1/drives" | "$JQ_BIN" .
     else
       id=$(resolve_drive "$1")
       prefix="${2:-}"
-      api_json GET "$BASE_URL/api/v1/drives/$id/files?prefix=$(urlenc "$prefix")" | "$JQ_BIN" .
+      api_json "$BASE_URL/api/v1/drives/$id/files?prefix=$(urlenc "$prefix")&limit=200" | "$JQ_BIN" .
     fi
     ;;
   cat)
     [[ $# -eq 2 ]] || die "usage: drive.sh cat <drive> <path>"
     id=$(resolve_drive "$1")
-    curl -fsS "$BASE_URL/api/v1/drives/$id/files/$(urlenc_path "$2")" "${auth_header[@]}"
-    ;;
-  put)
-    [[ $# -ge 2 ]] || die "usage: drive.sh put <drive> <path> --from <local-file>"
-    put_file "$@"
-    ;;
-  import)
-    [[ $# -ge 2 ]] || die "usage: drive.sh import <drive> <prefix> --from <local-folder> [--dry-run]"
-    drive="$1"; prefix="${2%/}"; shift 2
-    from=""; dry=0
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --from) from="$2"; shift 2 ;;
-        --dry-run) dry=1; shift ;;
-        *) die "unexpected import argument: $1" ;;
-      esac
-    done
-    [[ -d "$from" ]] || die "--from must be a folder"
-    uploaded=0
-    skipped=0
-    failed=0
-    planned=0
-    while IFS= read -r -d '' f; do
-      rel="${f#$from/}"
-      [[ "$rel" == .git/* || "$rel" == node_modules/* || "$rel" == ".DS_Store" || "$rel" == */.DS_Store ]] && continue
-      planned=$((planned + 1))
-      sz=$(wc -c < "$f" | tr -d ' ')
-      if [[ "$sz" -gt "$MAX_FILE_BYTES" ]]; then
-        echo "skip oversized $f ($sz bytes > $MAX_FILE_BYTES)" >&2
-        skipped=$((skipped + 1))
-        continue
-      fi
-      dest="$rel"
-      [[ -n "$prefix" ]] && dest="$prefix/$rel"
-      if [[ "$dry" -eq 1 ]]; then
-        echo "upload $f -> $dest"
-        skipped=$((skipped + 1))
-      else
-        if (put_file "$drive" "$dest" --from "$f" >/dev/null); then
-          uploaded=$((uploaded + 1))
-        else
-          failed=$((failed + 1))
-        fi
-      fi
-    done < <(find "$from" -type f -print0 | sort -z)
-    echo "planned=$planned uploaded=$uploaded skipped=$skipped failed=$failed"
-    [[ "$failed" -eq 0 ]] || exit 1
+    tmp=$(mktemp)
+    fetch "$BASE_URL/api/v1/drives/$id/files/$(urlenc_path "$2")" "$tmp" || die "$FETCH_ERROR"
+    cat "$tmp"
+    rm -f -- "$tmp"
     ;;
   export)
-    [[ $# -ge 2 ]] || die "usage: drive.sh export <drive> <prefix> --to <local-folder> [--dry-run]"
-    id=$(resolve_drive "$1"); prefix="${2%/}"; shift 2
+    [[ $# -ge 1 ]] || die "usage: drive.sh export <drive> [folder] --to <local-folder> [--dry-run]"
+    id=$(resolve_drive "$1"); shift
+    prefix=""
+    if [[ $# -gt 0 && "$1" != --* ]]; then
+      prefix="$1"; shift
+      while [[ "$prefix" == */ ]]; do prefix="${prefix%/}"; done
+    fi
     to=""; dry=0
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --to) to="$2"; shift 2 ;;
+        --to) to="${2:-}"; shift; [[ $# -eq 0 ]] || shift ;;
         --dry-run) dry=1; shift ;;
         *) die "unexpected export argument: $1" ;;
       esac
     done
     [[ -n "$to" ]] || die "--to is required"
-    cursor=""
-    total=0
-    while true; do
-      url="$BASE_URL/api/v1/drives/$id/files?prefix=$(urlenc "$prefix")&limit=200"
-      [[ -n "$cursor" ]] && url="$url&cursor=$(urlenc "$cursor")"
-      files=$(api_json GET "$url")
-      while IFS= read -r p; do
-        [[ -n "$p" ]] || continue
-        rel="$p"
-        [[ -n "$prefix" ]] && rel="${p#$prefix/}"
-        out="$to/$rel"
-        if [[ "$dry" -eq 1 ]]; then
-          echo "download $p -> $out"
-        else
-          mkdir -p "$(dirname "$out")"
-          curl -fsS "$BASE_URL/api/v1/drives/$id/files/$(urlenc_path "$p")" "${auth_header[@]}" -o "$out"
-        fi
-        total=$((total + 1))
-      done < <(echo "$files" | "$JQ_BIN" -r '.files[].path')
-      cursor=$(echo "$files" | "$JQ_BIN" -r '.nextCursor // empty')
-      [[ -n "$cursor" ]] || break
-    done
-    echo "files=$total"
-    ;;
-  rm)
-    [[ $# -ge 2 ]] || die "usage: drive.sh rm <drive> <path> [--recursive --confirm <path>]"
-    id=$(resolve_drive "$1"); path="$2"; shift 2
-    recursive=0; confirm=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --recursive) recursive=1; shift ;;
-        --confirm) confirm="$2"; shift 2 ;;
-        *) die "unexpected rm argument: $1" ;;
-      esac
-    done
-    if [[ "$recursive" -eq 1 ]]; then
-      [[ "$confirm" == "$path" ]] || die "recursive delete requires --confirm '$path'"
-      head=$(drive_head "$id")
-      api_json DELETE "$BASE_URL/api/v1/drives/$id/files/$(urlenc_path "$path")?recursive=true&baseVersionId=$(urlenc "$head")" | "$JQ_BIN" .
-    else
-      meta=$(file_meta "$id" "$path")
-      etag=$(echo "$meta" | "$JQ_BIN" -r '.etag')
-      curl -fsS -X DELETE "$BASE_URL/api/v1/drives/$id/files/$(urlenc_path "$path")" "${auth_header[@]}" -H "If-Match: $etag" | "$JQ_BIN" .
+
+    # A folder is asked for with its slash: the API matches a prefix as
+    # text, and "notes" would also bring "notes-old/".
+    list_prefix=""
+    [[ -z "$prefix" ]] || list_prefix="$prefix/"
+
+    part_dir=""
+    part_dir_name=""
+    part=""
+    page=$(mktemp)
+    cleanup() {
+      rm -f -- "$page" "$page.err"
+      [[ -z "$part_dir" ]] || rm -rf -- "$part_dir"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if [[ "$dry" -ne 1 ]]; then
+      mkdir -p -- "$to" || die "could not make $to"
+      to=$(CDPATH='' cd -- "$to" && pwd -P)
+      # Downloads arrive here, under a short name, and are renamed when
+      # they are whole. A name beside the file (name.part) would be too
+      # long for a file whose own name is near the 255-byte limit.
+      part_dir=$(mktemp -d "$to/.drive-export.XXXXXX") || die "could not write in $to"
+      part_dir_name="${part_dir##*/}"
+      part="$part_dir/part"
+      find_hash_tool
     fi
-    ;;
-  share)
-    [[ $# -ge 1 ]] || die "usage: drive.sh share <drive> --perms read|write [--prefix notes/] [--ttl 30d] [--label text] [--manage-tokens]"
-    id=$(resolve_drive "$1"); shift
-    perms="write"; prefix=""; ttl=""; label=""; manage_tokens="false"
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --perms) perms="$2"; shift 2 ;;
-        --prefix) prefix="$2"; shift 2 ;;
-        --ttl) ttl="$2"; shift 2 ;;
-        --label) label="$2"; shift 2 ;;
-        --manage-tokens) manage_tokens="true"; shift ;;
-        *) die "unexpected share argument: $1" ;;
-      esac
+
+    cursor=""
+    pages=0
+    while true; do
+      url="$BASE_URL/api/v1/drives/$id/files?prefix=$(urlenc "$list_prefix")&limit=200"
+      [[ -z "$cursor" ]] || url="$url&cursor=$(urlenc "$cursor")"
+      if ! fetch "$url" "$page"; then
+        [[ "$pages" -gt 0 ]] || die "$FETCH_ERROR"
+        echo "error: the Drive's file list could not be read: $FETCH_ERROR" >&2
+        echo "The export is not complete: files after this point were not looked at." >&2
+        export_totals || true
+        exit 1
+      fi
+      if ! "$JQ_BIN" -e '(.files | type) == "array"' "$page" >/dev/null 2>&1; then
+        echo "error: the Drive's file list was not what the API returns; nothing more was exported" >&2
+        export_totals || true
+        exit 1
+      fi
+      pages=$((pages + 1))
+      while IFS=$'\037' read -r kind f1 f2 f3; do
+        case "$kind" in
+          S) export_one "$f1" "$f2" "$f3" ;;
+          U) skip "$f1" "a name that cannot be written inside the folder: an empty, \".\" or \"..\" part, a leading slash, a control character or a backslash" ;;
+        esac
+      done < <("$JQ_BIN" -r "$LISTING_LINES" "$page")
+      next=$("$JQ_BIN" -r '.nextCursor | if type == "string" then . else "" end' "$page")
+      [[ -n "$next" ]] || break
+      if [[ "$next" == "$cursor" ]]; then
+        echo "error: the Drive's file list did not move on to its next page; nothing more was exported" >&2
+        export_totals || true
+        exit 1
+      fi
+      cursor="$next"
     done
-    body=$("$JQ_BIN" -n --arg p "$perms" --arg pp "$prefix" --arg ttl "$ttl" --arg label "$label" --argjson mt "$manage_tokens" \
-      '{perms:$p} + (if $mt then {manageTokens:true} else {} end) + (if $ttl == "" then {} else {ttl:$ttl} end) + (if $pp == "" then {} else {pathPrefix:$pp} end) + (if $label == "" then {} else {label:$label} end)')
-    api_json POST "$BASE_URL/api/v1/drives/$id/tokens" "$body" | "$JQ_BIN" -r '.shareBlock'
-    ;;
-  tokens)
-    [[ $# -eq 1 ]] || die "usage: drive.sh tokens <drive>"
-    id=$(resolve_drive "$1")
-    api_json GET "$BASE_URL/api/v1/drives/$id/tokens" | "$JQ_BIN" .
-    ;;
-  revoke)
-    [[ $# -eq 2 ]] || die "usage: drive.sh revoke <drive> <tokenId>"
-    id=$(resolve_drive "$1")
-    api_json DELETE "$BASE_URL/api/v1/drives/$id/tokens/$2" | "$JQ_BIN" .
-    ;;
-  delete)
-    [[ $# -ge 1 ]] || die "usage: drive.sh delete <drive> --confirm <drive name>"
-    id=$(resolve_drive "$1"); shift
-    confirm=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --confirm) confirm="$2"; shift 2 ;;
-        *) die "unexpected delete argument: $1" ;;
-      esac
-    done
-    drive=$(api_json GET "$BASE_URL/api/v1/drives/$id")
-    name=$(echo "$drive" | "$JQ_BIN" -r '.drive.name')
-    [[ "$confirm" == "$name" ]] || die "delete requires --confirm '$name'"
-    api_json DELETE "$BASE_URL/api/v1/drives/$id" | "$JQ_BIN" .
+
+    if [[ -n "$list_prefix" && $((exported + already + skipped + failed)) -eq 0 ]]; then
+      echo "no files under $list_prefix (the second argument is a folder; 'drive.sh cat' prints one file)" >&2
+    fi
+    export_totals || exit 1
     ;;
   *)
     die "unknown command: $CMD"

@@ -1,11 +1,11 @@
 {
   "name": "here.now",
-  "description": "Publish websites, apps, and files to live URLs at {slug}.here.now or custom domains. Publish HTML apps, documents, images, PDFs, videos, and static files, with access control, custom domains, analytics, and private Drive storage for agent files.",
-  "version": "0.1.2",
+  "description": "Publish websites, apps, and files to live URLs at {slug}.here.now or custom domains. Publish HTML apps, documents, images, PDFs, videos, and static files, with access control, custom domains, and analytics.",
+  "version": "0.1.3",
   "author": { "name": "here.now" },
   "homepage": "https://here.now",
   "repository": "https://github.com/heredotnow/skill",
   "license": "MIT",
-  "keywords": ["here.now", "herenow", "publish", "static-hosting", "deploy", "share", "drive", "storage"],
+  "keywords": ["here.now", "herenow", "publish", "static-hosting", "deploy", "share"],
   "logo": "assets/logo.svg"
 }
