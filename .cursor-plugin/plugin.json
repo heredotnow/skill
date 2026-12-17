@@ -1,7 +1,7 @@
 {
   "name": "here.now",
   "description": "Publish websites, apps, and files to live URLs at {slug}.here.now or custom domains. Publish HTML apps, documents, images, PDFs, videos, and static files, with access control, custom domains, and analytics.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "author": { "name": "here.now" },
   "homepage": "https://here.now",
   "repository": "https://github.com/heredotnow/skill",
