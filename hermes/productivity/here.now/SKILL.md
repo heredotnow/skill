@@ -14,7 +14,7 @@ description: >
   "put this in our company workspace". Agents can also buy a domain for a
   Site through here.now (no markup, DNS and SSL automatic) — use when asked
   to "buy a domain", "get me a .com for this", or "register a domain".
-version: 1.37.0
+version: 1.37.1
 author: here.now
 license: MIT
 prerequisites:
@@ -29,7 +29,7 @@ metadata:
 
 # here.now
 
-**Skill version: 1.37.0**
+**Skill version: 1.37.1**
 
 here.now lets agents publish websites and files to live URLs in seconds.
 
@@ -61,7 +61,7 @@ Topics that require current docs (do not rely on local skill text alone):
 - vanity URLs (`{site-name}.{name}.here.now`; see https://here.now/docs#vanity-urls)
 - buying a domain (search and quote first; state the price and the renewal price and get the user's explicit yes before calling purchase — purchases are final; see https://here.now/docs#buy-domain)
 - Site Data
-- proxy routes and service variables
+- proxy routes and secrets
 - limits and quotas
 - SPA routing
 - owner Site search
@@ -150,7 +150,7 @@ bash "$PUBLISH" {file-or-dir} --workspace {subdomain} --client hermes
 
 Requires a saved API key and membership in the workspace. List the user's workspaces (and valid subdomains) with `GET /api/v1/accounts`. Workspace Sites default to member-only access; the script reports the team URL as `publish_result.account_url`.
 
-For everything else — creating workspaces, invites and auto-join, workspace domains and variables, label renames — read the current docs:
+For everything else — creating workspaces, invites and auto-join, workspace domains and secrets, label renames — read the current docs:
 
 → **https://here.now/docs#workspaces**
 
@@ -332,7 +332,7 @@ For published sites:
 
 ## Beyond publish.sh
 
-For broader account and Site management — Site Data, search, analytics, delete, metadata, access control, domains, variables, proxy routes, duplication, and more — see the current docs:
+For broader account and Site management — Site Data, search, analytics, delete, metadata, access control, domains, secrets, proxy routes, duplication, and more — see the current docs:
 
 → **https://here.now/docs**
 
